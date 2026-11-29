@@ -1958,6 +1958,54 @@ class BaseCrawler:
     # 连打把内部冲突升级成对方眼里的「新会话直捣深链」（444 之源）
     last_busy: bool = False
 
+    def _scope_airports(self, results, from_city, to_city):
+        """机场级航线剔除同城其他机场的班次（所有渠道共用出口）。
+
+        渠道按城市码查（NRT/HND→TYO），往返与日历通路不像携程单程那样
+        在解析期按机场过滤——2026-11 实测 HKG→HND 往返行里成田班次多于
+        羽田，两条航线拿到同一份价格、心理价提醒会被另一机场的票触发。
+        按行内 extra 逐个航班剔除，行价取剩余航班最低；全被剔除的行丢弃。
+        认不出机场的航班保留（other_airport_same_city 宁缺勿错）。"""
+        from core.intl import other_airport_same_city
+        keep, dropped = [], 0
+        for fp in results:
+            raw = getattr(fp, "extra", None)
+            try:
+                elems = json.loads(raw) if isinstance(raw, str) and raw else None
+            except (TypeError, ValueError):
+                elems = None
+            if not isinstance(elems, list) or not elems:
+                keep.append(fp)
+                continue
+            left = [e for e in elems if not (isinstance(e, dict) and (
+                other_airport_same_city(to_city, e.get("arrAirport"),
+                                        e.get("arrAirportCode"))
+                or other_airport_same_city(from_city, e.get("depAirport"),
+                                           e.get("depAirportCode"))))]
+            dropped += len(elems) - len(left)
+            if not left:
+                continue
+            if len(left) < len(elems):
+                priced = [e for e in left if isinstance(e, dict)
+                          and isinstance(e.get("price"), (int, float))
+                          and e["price"] > 0]
+                fp.extra = json.dumps(left, ensure_ascii=False)
+                if priced:
+                    # 行头（价/航班号/时刻）跟着最低价航班走，不然被剔的
+                    # 那班的航班号会挂在剩余最低价上
+                    best = min(priced, key=lambda e: e["price"])
+                    fp.price = float(best["price"])
+                    fp.flight_no = str(best.get("code") or best.get("flight")
+                                       or fp.flight_no)
+                    fp.airline = str(best.get("airline") or fp.airline)
+                    fp.depart_time = str(best.get("depTime") or "")
+                    fp.arrive_time = str(best.get("arrTime") or "")
+            keep.append(fp)
+        if dropped:
+            self.logger.info("[%s] %s→%s 剔除同城其他机场班次 %d 个",
+                             self.name, from_city, to_city, dropped)
+        return keep
+
     def safe_fetch(self, from_city: str, to_city: str, dates: List[str],
                    ret_date: str = "") -> List[FlightPrice]:
         self.last_busy = False
@@ -2000,6 +2048,7 @@ class BaseCrawler:
                              (" · " + _scope) if _scope else "")
             results = self.fetch(from_city, to_city, dates,
                                  ret_date=ret_date) or []
+            results = self._scope_airports(results, from_city, to_city)
             self.logger.info("[%s] 抓取完成，得到 %d 条记录%s",
                              self.name, len(results),
                              (" · " + _scope) if _scope else "")

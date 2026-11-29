@@ -81,7 +81,7 @@ class _Bot(T.TelegramBot):
         self.saved.append(users)
         self.cfg_users = users
 
-    def reply(self, text):
+    def reply(self, text, buttons=None, html=False):
         self.out.append(text)
 
 
@@ -108,6 +108,7 @@ def test_price_marks_budget_hit(tmp_path):
                "alert_direct": 1600}], db=_db(tmp_path))
     b.handle("/price")
     assert "￥1500 tongcheng UO850" in b.out[-1] and "✅ 已到心理价" in b.out[-1]
+    assert '去买：<a href="https://flights.ctrip.com/online/list/round-hkg-tyo' in b.out[-1]
 
 
 def test_start_bot_needs_commands_flag(monkeypatch):
@@ -255,3 +256,20 @@ def test_ask_keeps_context_between_turns(monkeypatch):
         h["ts"] -= 7200
     b.handle("@bot 第三句")
     assert seen[2] == ["樱花季呢", "回答2"]
+
+
+def test_budget_command_single_and_all():
+    b = _Bot([{"from": "HKG", "to": "NRT", "dates": [D1], "ret_dates": [D2], "alert_direct": 0},
+              {"from": "HKG", "to": "HND", "dates": [D1], "ret_dates": [D2], "alert_direct": 0}])
+    b.handle("/budget 2 1500")
+    assert [r["alert_direct"] for r in b.cfg_users[0]["routes"]] == [0, 1500.0]
+    b.handle("/budget all ￥1400")
+    assert {r["alert_direct"] for r in b.cfg_users[0]["routes"]} == {1400.0}
+    b.handle("/budget 9 1")
+    assert "用法" in b.out[-1] and len(b.saved) == 2
+
+
+def test_long_reply_split_on_lines():
+    parts = T.TelegramBot._chunks("\n".join("行%03d " % i + "x" * 90 for i in range(100)), 1000)
+    assert len(parts) > 1 and all(len(p) <= 1000 for p in parts)
+    assert "\n".join(parts).count("行") == 100        # 不丢行、不切行

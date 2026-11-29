@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import sqlite3
+import html as _html
 import json
 import threading
 import time
@@ -26,6 +27,8 @@ from datetime import date
 
 import httpx
 
+from core import routes_api
+from core.channel_links import buy_links
 from core.intl import city_name_of
 
 _HELP = (
@@ -35,19 +38,22 @@ _HELP = (
     "/watch HKG NRT 2026-12-20 [2026-12-27] [3000] — 加航线"
     "（第二个日期=返程，末尾数字=每人含税心理价；默认只盯直飞）\n"
     "/unwatch 2 — 删第 2 条航线\n"
+    "/budget 2 1500 — 第 2 条的心理价设为 ￥1500（/budget all 1500=全部；0=取消）\n"
     "/scan — 立即扫描一轮\n"
     "也可以直接 @我 说话，如「12 月 20 号香港飞东京，玩 5 天，3000 以内」")
 _COMMANDS = [("price", "各航线最低价"), ("routes", "监控中的航线"),
              ("watch", "加航线：/watch HKG NRT 2026-12-20 [返程] [心理价]"),
              ("unwatch", "删航线：/unwatch 序号"), ("scan", "立即扫描一轮"),
+             ("budget", "心理价：/budget 序号|all 价格"),
              ("help", "指令说明")]
-_MUTATING = {"watch", "unwatch", "scan"}
+_MUTATING = {"watch", "unwatch", "scan", "budget"}
 _READONLY = {"price", "routes", "help"}
 _NL_PROMPT = """你是群里的机票助手，帮用户盯机票、查价、出主意。只输出 JSON 对象：
 {"commands": ["/指令 参数", ...], "reply": "给用户的中文回复"}
 可用指令（只在需要动作时给；纯聊天/答疑时 commands 留空）：
 /watch 出发三字码 到达三字码 去程YYYY-MM-DD [返程YYYY-MM-DD] [每人含税心理价数字]
 /unwatch 序号
+/budget 序号或all 每人含税心理价（往返=往返总价；0=取消）
 /price
 /routes
 /scan
@@ -269,12 +275,30 @@ class TelegramBot(threading.Thread):
             raise RuntimeError("%s: %s" % (method, d.get("description")))
         return d.get("result")
 
-    def reply(self, text: str, buttons: list = None):
+    @staticmethod
+    def _chunks(text: str, limit: int = 3800) -> list:
+        """按整行切成不超过 limit 的几段（Telegram 单条 4096 上限；整行切
+        不会把 HTML 链接标签切成两半）。单行超长才硬截。"""
+        out, cur = [], ""
+        for ln in text.split("\n"):
+            ln = ln[:limit]
+            if cur and len(cur) + 1 + len(ln) > limit:
+                out.append(cur)
+                cur = ln
+            else:
+                cur = cur + "\n" + ln if cur else ln
+        return out + ([cur] if cur else [])
+
+    def reply(self, text: str, buttons: list = None, html: bool = False):
         try:
-            extra = ({"reply_markup": {"inline_keyboard": [buttons]}}
-                     if buttons else {})
-            self._call("sendMessage", chat_id=self.chat_id, text=text[:4000],
-                       disable_web_page_preview=True, **extra)
+            parts = self._chunks(text) or [""]
+            for k, part in enumerate(parts):
+                extra = ({"reply_markup": {"inline_keyboard": [buttons]}}
+                         if buttons and k == len(parts) - 1 else {})
+                if html:
+                    extra["parse_mode"] = "HTML"
+                self._call("sendMessage", chat_id=self.chat_id, text=part,
+                           disable_web_page_preview=True, **extra)
         except Exception as e:
             self.logger.warning("[TG指令] 回复失败: %s", e)
 
@@ -428,22 +452,13 @@ class TelegramBot(threading.Thread):
         self.reply(_HELP)
 
     def _users(self) -> list:
-        r = httpx.get(self.web + "/api/config", timeout=15, trust_env=False)
-        r.raise_for_status()
-        return r.json().get("users") or []
+        return routes_api.load_users(self.web)
 
     def _me(self, users: list) -> dict:
-        for u in users:
-            if not self.user or u.get("name") == self.user:
-                return u
-        raise RuntimeError("配置里没有用户 %s" % self.user)
+        return routes_api.pick_user(users, self.user)
 
     def _save(self, users: list):
-        r = httpx.post(self.web + "/api/config", json={"users": users},
-                       timeout=30, trust_env=False)
-        d = r.json()
-        if r.status_code != 200 or not d.get("ok"):
-            raise RuntimeError(d.get("err") or "HTTP %s" % r.status_code)
+        routes_api.save_users(self.web, users)
 
     def cmd_routes(self, args):
         routes = self._me(self._users()).get("routes") or []
@@ -458,13 +473,15 @@ class TelegramBot(threading.Thread):
         if not routes:
             self.reply("还没有航线，先 /watch 加一条")
             return
-        lines = self.price_lines(routes)
+        lines = [_html.escape(ln) if not ln.startswith("   去买：") else ln
+                 for ln in self.price_lines(routes, links=True)]
         lines.append("价格=渠道含税总价%s；以原平台下单页为准" %
                      ("（往返为往返总价）" if any(
                          r.get("ret_dates") for r in routes) else ""))
-        self.reply("\n".join(lines))
+        self.reply("\n".join(lines), html=True)
 
-    def price_lines(self, routes: list, hours: int = 24) -> list:
+    def price_lines(self, routes: list, hours: int = 24,
+                    links: bool = False) -> list:
         """各航线各日期在 hours 小时内采到的最低价，一行一个日期组合。"""
         lines = []
         for i, r in enumerate(routes, 1):
@@ -481,6 +498,12 @@ class TelegramBot(threading.Thread):
                        and price <= float(r["alert_direct"]) else "")
                 lines.append("   %s：￥%.0f %s %s（%s 采集）%s" % (
                     tag, price, plat, fno or "", str(at)[5:16], hit))
+                if links:
+                    lines.append("   去买：" + " · ".join(
+                        '<a href="%s">%s</a>' % (_html.escape(b["url"]), b["name"])
+                        for b in buy_links(r.get("from"), r.get("to"), x["dep"],
+                                           x["ret"], r.get("from_name", ""),
+                                           r.get("to_name", ""))))
         return lines
 
     def cmd_watch(self, args):
@@ -497,6 +520,29 @@ class TelegramBot(threading.Thread):
         self._save(users)
         self.reply("已加入第 %d 条：%s\n只盯直飞；下一轮扫描开始采价，/scan 可立即扫"
                    % (len(routes), route_label(route)))
+
+    def cmd_budget(self, args):
+        """/budget 序号 价格 或 /budget all 价格（0=取消心理价）。"""
+        users = self._users()
+        routes = self._me(users).get("routes") or []
+        try:
+            which, price = args[0].lower(), float(args[1].lstrip("¥￥"))
+            idx = None if which == "all" else int(which)
+            assert idx is None or 1 <= idx <= len(routes)
+        except (IndexError, ValueError, AssertionError):
+            self.reply("用法：/budget 序号 价格，或 /budget all 价格（0=取消；"
+                       "/routes 查序号，共 %d 条）" % len(routes))
+            return
+        if idx is None:
+            n = routes_api.set_budget(users, price, self.user, all_routes=True)
+        else:
+            routes[idx - 1]["alert_direct"] = float(price)
+            n = 1
+        self._save(users)
+        self.reply("已把 %s 的心理价设为 %s（每人含税总价，往返=往返总价）；"
+                   "下一轮扫描起直飞价不高于它就推送" % (
+                       "全部 %d 条航线" % n if idx is None else "第 %d 条" % idx,
+                       "￥%.0f" % price if price else "不设"))
 
     def cmd_unwatch(self, args):
         users = self._users()
