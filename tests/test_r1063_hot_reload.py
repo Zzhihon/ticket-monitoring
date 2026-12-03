@@ -340,12 +340,29 @@ def test_private_pacing_refresh_picks_up_the_disclosed_switches():
 
 
 def test_reload_config_also_refreshes_the_crawler_private_pacing():
-    """接线钉：`reload_config()` 必须把私有节流实例也刷一遍（不是只刷 rt 那份）。"""
+    """接线钉：`reload_config()` 必须把私有节流实例也刷一遍（不是只刷 rt 那份）。
+
+    刷新本体必须定义在 make_sweep_job 里：实例缓存、锁、session_root 都是它
+    的局部变量。旧版把这段直接写在 main() 的 reload_config 里，每次热重载都
+    NameError 被 except 吞掉、私有节流从没刷新过——而只查「源码里有
+    pacing_cfg_for(」的旧钉照样全绿。"""
     seg = _reload_seg()
-    assert "pacing_cfg_for(" in seg, (
+    assert 'rt["refresh_crawler_pacing"](cfg)' in seg, (
         "热重载只刷了 rt[\"pacing\"]：采集器私有实例（静默窗/错峰/并发）"
         "要等到下一轮重建实例才生效")
-    assert "_pacing" in seg, "热重载里没有找到对采集器私有实例的引用"
+    import ast
+    tree = ast.parse(open(os.path.join(ROOT, "main.py"), encoding="utf-8").read())
+    sweep = next(n for n in tree.body
+                 if isinstance(n, ast.FunctionDef) and n.name == "make_sweep_job")
+    inner = {n.name: n for n in ast.walk(sweep) if isinstance(n, ast.FunctionDef)}
+    assert "refresh_crawler_pacing" in inner, "刷新函数要定义在 make_sweep_job 闭包里"
+    names = {x.id for x in ast.walk(inner["refresh_crawler_pacing"])
+             if isinstance(x, ast.Name)}
+    assert {"crawler_cache", "crawler_cache_lock", "session_root",
+            "pacing_cfg_for"} <= names
+    local = {t.id for n in sweep.body if isinstance(n, ast.Assign)
+             for t in n.targets if isinstance(t, ast.Name)}
+    assert {"crawler_cache", "crawler_cache_lock", "session_root"} <= local
 
 
 # ---------------------------------------------------------------------------

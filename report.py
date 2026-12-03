@@ -854,7 +854,18 @@ def render_flights_table(rows, title, out_path="data/flights_table.png",
             _dac = str(f.get("depAirportCode") or "").strip()
             _aac = str(f.get("arrAirportCode") or "").strip()
             _apt = f"{_dac}→{_aac}" if (_dac and _aac) else ""
+            # 往返标记（价格=往返总价，只看去程时刻会读成单程价）：排在
+            # 次行最前，超宽丢词时最后才轮到它；回程航班/日期有就带
+            _rt = ""
+            if str(f.get("tripType") or "").upper() == "RT":
+                _rd = re.sub(r"\D", "", str(f.get("returnDate")
+                                             or f.get("backDate") or ""))
+                _rt = " ".join(x for x in (
+                    "往返总价", ("回" + str(f.get("returnFlight") or "").strip()
+                              if f.get("returnFlight") else ""),
+                    (f"{_rd[4:6]}/{_rd[6:]}" if len(_rd) == 8 else "")) if x)
             return [(k, t) for k, t in (
+                ("trip", _rt),
                 ("plane", (f.get("plane") or "").strip()),
                 ("planeSize", (f.get("planeSize") or "").strip()),
                 # 机场码辨识槽（上方 _apt 注）：紧随机型（行辨识信息
@@ -2194,6 +2205,15 @@ def upload_chart(png_path, cfg, logger, ih=None):
     if ih is None:
         ih = _image_host_cfg(cfg or {})
     provider = (ih.get("provider") or "").strip().lower()
+    if provider == "local":
+        # 不上传：只给能直接传文件的通道用（Telegram 发照片、邮件 CID
+        # 内嵌）。路径形态与 ghimg 同构（charts/日期/stem_时分秒），
+        # notifier._local_push_image 按它反推本地 data/{stem}.png；
+        # 钉钉/Server酱/ntfy 只认公网直链，选 local 时它们看不到图
+        now = datetime.now()
+        stem, ext = os.path.splitext(os.path.basename(png_path))
+        return (f"local://charts/{now.strftime('%Y%m%d')}/"
+                f"{stem}_{now.strftime('%H%M%S')}{ext}")
     if provider == "freeimage":
         return upload_freeimage(png_path, logger)
     if provider == "ghimg" and (ih.get("repo") or "").strip() \

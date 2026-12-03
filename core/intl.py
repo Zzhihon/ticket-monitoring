@@ -461,6 +461,38 @@ def airport_city_code(code) -> str:
     return INTL_AIRPORT_CITY.get(c, c)
 
 
+def _airport_keyword(code) -> str:
+    """机场码 → 机场名里的辨识词：展示名去掉城市短名（「东京成田」→
+    「成田」）。城市级码或没登记的码返回空串（无从辨识）。"""
+    c = str(code or "").strip().upper()
+    name, city = INTL_CITY_NAME.get(c, ""), INTL_CITY_SHORT.get(c, "")
+    if not name or not city or name == city or not name.startswith(city):
+        return ""
+    return name[len(city):]
+
+
+def other_airport_same_city(code, airport_name="", airport_code="") -> bool:
+    """这一行的机场是否是「同城的另一个机场」（NRT 航线遇到羽田）。
+
+    渠道按城市码查（NRT/HND→TYO），同城多场混在一起返回；机场级航线
+    要把同城别的机场剔掉，否则成田、羽田两条航线拿到同一份价格。只在
+    能确认是同城另一机场时返回 True：城市级航线、认不出的机场名（中转
+    行写的是中转地机场）都返回 False，宁缺勿错不误删。"""
+    c = str(code or "").strip().upper()
+    city = airport_city_code(c)
+    if city == c:
+        return False
+    ac = str(airport_code or "").strip().upper()
+    if _is_iata3(ac):
+        return ac != c and airport_city_code(ac) == city
+    name = str(airport_name or "")
+    if not name or _airport_keyword(c) and _airport_keyword(c) in name:
+        return False
+    return any(airport_city_code(o) == city and o != c
+               and _airport_keyword(o) and _airport_keyword(o) in name
+               for o in INTL_AIRPORT_CITY)
+
+
 def is_intl_city(code) -> bool:
     """三字码 → 是否国际城市/机场：合法 IATA3 且不在大陆码全集。
     非法码（空串/中文/数字）恒 False（宁缺勿错——判不了的不硬判）。"""

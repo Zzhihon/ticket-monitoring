@@ -647,11 +647,13 @@ class TongchengCrawler(BaseCrawler):
         # 非往返：真实列表/日历兜底；RT 已在上面由 _fetch_intl_rt 分流。
         return self._intl_browser_fallback(from_city, to_city, dates, fc, tc)
 
-    def _intl_rt_url(self, fc: str, tc: str, date: str,
+    @classmethod
+    def _intl_rt_url(cls, fc: str, tc: str, date: str,
                      ret_date: str) -> str:
-        """book1 国际往返结果页：para 用城市码，展示名用中文短名。"""
+        """book1 国际往返结果页：para 用城市码，展示名用中文短名。
+        类方法：core.channel_links.buy_links 不建实例直接复用。"""
         def _name(city: str) -> str:
-            return self.CITY_NAME.get(city) or city_short_of(city) or city
+            return cls.CITY_NAME.get(city) or city_short_of(city) or city
         para = "%s*%s*%s*%s*RT*1_0_0*Y|S|C|F" % (
             fc, tc, date, ret_date)
         return ("https://www.ly.com/iflight/book1.html?para="

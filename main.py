@@ -2156,6 +2156,27 @@ def make_sweep_job(cfg, rt, logger, storage, charts_fn):
                     del crawler_cache[key]
     rt["clear_crawlers"] = clear_crawlers
 
+    def refresh_crawler_pacing(new_cfg) -> int:
+        """热重载：只刷**已经建过**的采集器私有节流实例的阈值（refresh 保留
+        熔断/令牌桶既成状态），返回刷了几份。递进去的 cfg 与构造时同形
+        （只有 crawler 段 + user_data_dir + android）。"""
+        from crawlers.base import pacing_cfg_for
+        _ccfg = dict((new_cfg.get("crawler") or {}))
+        _ccfg["user_data_dir"] = session_root
+        _ccfg["android"] = new_cfg.get("android") or {}
+        _hot_pcf = pacing_cfg_for(_ccfg)
+        n = 0
+        with crawler_cache_lock:
+            for _insts in crawler_cache.values():
+                for _inst in _insts:
+                    _priv = getattr(_inst, "_pacing", None)
+                    if _priv is not None:
+                        _priv.refresh(_hot_pcf)
+                        n += 1
+        return n
+
+    rt["refresh_crawler_pacing"] = refresh_crawler_pacing
+
     def get_crawlers(platforms):
         key = tuple(sorted(set(platforms)))
         with crawler_cache_lock:
@@ -2523,7 +2544,7 @@ def make_sweep_job(cfg, rt, logger, storage, charts_fn):
         走的是不同入口/登录墙，混在一起自检会把"国际被拦"误读成"整家挂"。
         查询取该 scope 第一条航线的第一个日期——自检验的是链路，不是价格。
         """
-        from datetime import datetime as _dtm
+        from datetime import datetime as _dtm, timedelta as _tdl
         _want = str(scope or "").strip().lower()
         if _want not in ("", "dom", "intl"):
             return {"ok": False, "err": "scope 必须是 dom/intl/空"}
@@ -2571,7 +2592,10 @@ def make_sweep_job(cfg, rt, logger, storage, charts_fn):
                         "err": "当前配置没有%s航线，无法按该范围自检"
                                % ("国际" if _want == "intl" else "国内")}
             if not q:
-                q = ("SHA", "NRT", _dtm.now().strftime("%Y-%m-%d"))
+                # 兜底用明天：同程等窗历从明天起，用今天会被当「已过期」
+                # 整轮跳过，自检 0 条、登录态永远停在「已存待验」
+                q = ("SHA", "NRT", (_dtm.now() + _tdl(days=1))
+                     .strftime("%Y-%m-%d"))
             warm = None
             if str(getattr(c, "warmup_url", "") or "").strip():
                 with channel_slot(c.name):
@@ -4412,20 +4436,10 @@ def main():
         # 静默窗/调度周期不在本实例可达范围——那两条由上面的
         # `rt["pacing"].refresh(cfg)` 与调度器承接，热生效的也是那两份。
         try:
-            from crawlers.base import pacing_cfg_for
-            _ccfg = dict((cfg.get("crawler") or {}))
-            _ccfg["user_data_dir"] = session_root
-            _ccfg["android"] = cfg.get("android") or {}
-            _hot_pcf = pacing_cfg_for(_ccfg)
-            _n_priv = 0
-            with crawler_cache_lock:
-                for _insts in crawler_cache.values():
-                    for _inst in _insts:
-                        _priv = getattr(_inst, "_pacing", None)
-                        if _priv is None:
-                            continue
-                        _priv.refresh(_hot_pcf)
-                        _n_priv += 1
+            # 实例缓存/锁/session_root 都在 make_sweep_job 的闭包里，本函数
+            # 看不到（原地引用曾每次热重载都 NameError、私有节流从没刷新过）；
+            # 由它挂到 rt 上的 refresh_crawler_pacing 在闭包内完成
+            _n_priv = rt["refresh_crawler_pacing"](cfg)
             if _n_priv:
                 logger.info("[热重载] 采集器私有节流实例已刷新 %d 份"
                             "（速率/熔断/错峰/并发当场生效）", _n_priv)
@@ -4589,6 +4603,15 @@ def main():
             except Exception:
                 pass
             rt["web_port"] = int((cfg.get("web") or {}).get("port", 8765))
+            # Telegram 群指令（notifier.telegram.commands 开了才起线程）：
+            # 读写配置走刚起来的控制台 /api/config，所以放在 start_web 之后
+            try:
+                from core.tgbot import start_bot
+                start_bot(cfg, logger, rt["web_port"],
+                          str((cfg.get("output") or {}).get("db_path")
+                              or "data/prices.db"))
+            except Exception as _tg_err:
+                logger.warning("[TG指令] 启动失败: %s", _tg_err)
             rt["headless"] = bool((cfg.get("crawler") or {}).get(
                 "headless", True))
             # 采集代理启动态初值（热重载 diff 基准，r319）

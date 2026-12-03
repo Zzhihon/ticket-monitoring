@@ -330,6 +330,47 @@ def login_entry_url(plat: str, surface: str = "pc") -> str:
     return ""
 
 
+def buy_links(fc, tc, date, ret_date="", fn="", tn="",
+              plats=("ctrip", "tongcheng")):
+    """一条航线一个日期组合的「去买」链接：[{plat, name, url}]。
+
+    往返用爬虫采价的同一个结果页（携程 PC `round-…&containstax=1`、
+    同程 book1 `…*RT*`），打开就是渠道自己的往返总价列表；单程用
+    channel_links 的航线直达页。国际机场级航线按城市码打开（渠道就是
+    这么查的），页面里要自己认准机场。拼不出来的渠道不出。"""
+    fc, tc = str(fc or "").upper(), str(tc or "").upper()
+    intl = is_intl_route(fc, tc)
+    out = []
+    for plat in plats:
+        url = None
+        try:
+            if ret_date and plat == "ctrip":
+                from crawlers.ctrip import CtripCrawler
+                f, t = ((airport_city_code(fc), airport_city_code(tc))
+                        if intl else (fc, tc))
+                url = CtripCrawler.URL_RT_PC.format(
+                    from_city=f.lower(), to_city=t.lower(),
+                    date=date, ret_date=ret_date)
+            elif ret_date and plat == "tongcheng" and intl:
+                from crawlers.tongcheng import TongchengCrawler
+                url = TongchengCrawler._intl_rt_url(
+                    airport_city_code(fc), airport_city_code(tc),
+                    date, ret_date)
+            elif not ret_date:
+                for surface in ("pc", "h5"):
+                    url = _route_url(plat, surface,
+                                     "intl" if intl else "domestic",
+                                     fc, tc, _name(fc, fn), _name(tc, tn), date)
+                    if url:
+                        break
+        except Exception:
+            url = None
+        if url:
+            out.append({"plat": plat, "name": PLAT_NAME.get(plat, plat),
+                        "url": url})
+    return out
+
+
 def channel_links(fc="", tc="", date="", fn="", tn=""):
     fc = str(fc or "").upper().strip()
     tc = str(tc or "").upper().strip()

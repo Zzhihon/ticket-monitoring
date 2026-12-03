@@ -315,7 +315,7 @@ def test_probe_channel_scope_selects_domestic_route(tmp_path, monkeypatch):
 
 
 def test_probe_channel_without_routes_uses_today_fallback(tmp_path, monkeypatch):
-    """没有配置航线时自检仍要能跑：用今天 SHA→NRT 兜底，不能 NameError。
+    """没有配置航线时自检仍要能跑：用明天 SHA→NRT 兜底，不能 NameError。
 
     2026-11-02 Linux 社区反馈：点「核验」报 `name '_dtm' is not defined`。
     根因是 `probe_channel` 的兜底分支用了 `_dtm`，但该导入只在
@@ -332,7 +332,8 @@ def test_probe_channel_without_routes_uses_today_fallback(tmp_path, monkeypatch)
     out = rt["probe_channel"]("qunar")
     assert out["ok"] is True, out
     assert out["query"][:2] == ["SHA", "NRT"]
-    assert out["query"][2] == dt.date.today().isoformat()
+    # 兜底日期是明天：同程等窗历从明天起，用今天会整轮跳过（main.py 注）
+    assert out["query"][2] == (dt.date.today() + dt.timedelta(days=1)).isoformat()
 
 
 def test_probe_channel_rejects_concurrent(tmp_path, monkeypatch):
